@@ -1,14 +1,11 @@
 import cv2
-from deepface import DeepFace
-import numpy as np
-import time
-import sys
 import argparse
-from collections import deque
+import sys
+import time
+
+from emotion_state import BackgroundAnalyzer, EmotionSmoother
 
 # ── Emotion config ─────────────────────────────────────────────────────────────
-ALL_EMOTIONS = ["angry", "disgust", "fear", "happy", "sad", "surprise", "neutral"]
-
 EMOTION_COLORS = {
     "happy":    (0, 220, 100),
     "sad":      (255, 120, 50),
@@ -29,20 +26,18 @@ EMOTION_LABELS = {
     "neutral":  "NEUTRAL",
 }
 
-# ── Smoothing & stability ──────────────────────────────────────────────────────
-SMOOTH_ALPHA      = 0.12   # EMA weight — lower = smoother transitions
-CONSISTENCY_K     = 8     # frames new dominant must hold before label switches
-HYSTERESIS_MARGIN = 8.0   # new emotion must lead current by this % to trigger switch
-ANALYSIS_W        = 480   # width to downscale frame to before DeepFace (more stable)
+ANALYSIS_W = 480          # frames are shrunk to this width before analysis
+ANALYSIS_INTERVAL = 0.15  # seconds, so at most about 6 analyses a second
 
-# ── Camera detection ───────────────────────────────────────────────────────────
-HP_TRUEVSION_INDEX = 1   # default camera
+# DirectShow only exists on Windows; let OpenCV choose elsewhere.
+CAMERA_API = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+
 
 def scan_cameras(max_idx=8):
     """Return list of (index, width, height, fps) for every working camera."""
     found = []
     for i in range(max_idx):
-        cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
+        cap = cv2.VideoCapture(i, CAMERA_API)
         if cap.isOpened():
             ret, _ = cap.read()
             if ret:
@@ -59,7 +54,7 @@ def pick_camera(preselected=None):
     Terminal camera picker.
     Lists available cameras by their actual index number.
     User types the index they want (e.g. 0, 1, 2...).
-    Pressing Enter uses HP TrueVision (index 1) as the default.
+    Pressing Enter uses the first camera found.
     Pass preselected=<int> to skip the prompt entirely.
     """
     print("\n" + "═" * 54)
@@ -75,17 +70,11 @@ def pick_camera(preselected=None):
 
     valid_indices = []
     for (cam_idx, w, h, fps) in cameras:
-        label = ""
-        if cam_idx == 1:
-            label = "  ← HP TrueVision FHD  [default]"
-        elif cam_idx == 0:
-            label = "  ← OMEN Cam & Voice"
         fps_str = f"{int(fps)}fps" if fps > 0 else "?"
-        print(f"  Camera {cam_idx} — {w}x{h} @ {fps_str}{label}")
+        print(f"  Camera {cam_idx} — {w}x{h} @ {fps_str}")
         valid_indices.append(cam_idx)
 
-    # Pick the default: HP TrueVision (1) if available, else first found
-    default_idx = HP_TRUEVSION_INDEX if HP_TRUEVSION_INDEX in valid_indices else valid_indices[0]
+    default_idx = valid_indices[0]
 
     # If caller pre-selected (via --camera flag), honour it
     if preselected is not None:
@@ -96,7 +85,7 @@ def pick_camera(preselected=None):
         else:
             print(f"  ⚠  Camera {preselected} not found, falling back to default ({default_idx}).")
 
-    print(f"\n  Type the camera number you want, then press Enter.")
+    print("\n  Type the camera number you want, then press Enter.")
     print(f"  Press Enter alone to use the default (Camera {default_idx}).")
     print("═" * 54)
 
@@ -191,6 +180,20 @@ def preprocess_frame(frame):
     return sharp
 
 
+def analyze_frame(frame):
+    """Emotion scores and face box for one frame. Runs on the background thread."""
+    from deepface import DeepFace  # slow import, so it doesn't delay the camera picker
+
+    scale = min(1.0, ANALYSIS_W / frame.shape[1])
+    small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    results = DeepFace.analyze(preprocess_frame(small), actions=["emotion"],
+                               detector_backend="opencv", enforce_detection=True, silent=True)
+    # With several people in view, follow the closest (largest) face.
+    face = max(results, key=lambda r: r["region"]["w"] * r["region"]["h"])
+    box = {k: int(face["region"][k] / scale) for k in ("x", "y", "w", "h")}
+    return {"emotions": face["emotion"], "region": box}
+
+
 # ── Main ───────────────────────────────────────────────────────────────────────
 def run():
     # ── Camera selection (optional --camera flag) ─────────────────────────────
@@ -203,7 +206,7 @@ def run():
     if cam_idx is None:
         return
 
-    cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW)
+    cap = cv2.VideoCapture(cam_idx, CAMERA_API)
 
     # ── Camera quality settings ───────────────────────────────────────────────
     cap.set(cv2.CAP_PROP_FRAME_WIDTH,  1280)
@@ -217,24 +220,14 @@ def run():
     cap.set(cv2.CAP_PROP_SATURATION,  128)
     cap.set(cv2.CAP_PROP_BUFFERSIZE,    1)   # minimal capture latency
 
-    # ── Smoothed emotion state ────────────────────────────────────────────────
-    smoothed        = {e: 0.0 for e in ALL_EMOTIONS}
-    dominant_buf    = deque(maxlen=CONSISTENCY_K)
-    stable_dominant = "neutral"
-    last_region     = {}
-    display_emotions = {e: 0.0 for e in ALL_EMOTIONS}
+    smoother = EmotionSmoother()
+    analyzer = BackgroundAnalyzer(analyze_frame, ANALYSIS_INTERVAL)
+    seen = 0
+    last_region = {}
 
-    last_analysis_time = 0.0
-    analysis_interval  = 0.18   # ~5-6 DeepFace calls/sec (more stable than 0.15)
+    fps_timer, fps, frame_count = time.time(), 0, 0
 
-    fps_timer   = time.time()
-    fps         = 0
-    frame_count = 0
-
-    BACKENDS    = ["ssd", "opencv", "haarcascade"]
-    backend_idx = 0
-
-    print("[INFO] Starting — press Q in the window to quit.")
+    print("[INFO] Starting. The first run downloads the model. Press Q in the window to quit.")
 
     while True:
         ret, frame = cap.read()
@@ -253,73 +246,17 @@ def run():
             frame_count = 0
             fps_timer   = now
 
-        # ── DeepFace analysis (periodic) ──────────────────────────────────────
-        if now - last_analysis_time >= analysis_interval:
-            last_analysis_time = now
-            try:
-                # ── Downscale for faster, more consistent analysis ────────────
-                scale  = ANALYSIS_W / max(frame.shape[1], 1)
-                small  = cv2.resize(frame,
-                                    (int(frame.shape[1] * scale), int(frame.shape[0] * scale)),
-                                    interpolation=cv2.INTER_AREA)
-                proc   = preprocess_frame(small)
-
-                results = DeepFace.analyze(
-                    proc,
-                    actions=["emotion"],
-                    enforce_detection=False,
-                    detector_backend=BACKENDS[backend_idx],
-                    silent=True,
-                )
-                result       = results[0] if isinstance(results, list) else results
-                raw_emotions = result.get("emotion", {})
-
-                # Scale region coords back to full-resolution frame
-                reg = result.get("region", {})
-                if reg and scale != 1.0:
-                    inv = 1.0 / scale
-                    last_region = {
-                        "x": int(reg.get("x", 0) * inv),
-                        "y": int(reg.get("y", 0) * inv),
-                        "w": int(reg.get("w", 0) * inv),
-                        "h": int(reg.get("h", 0) * inv),
-                    }
-                else:
-                    last_region = reg
-
-                # ── EMA smoothing ─────────────────────────────────────────────
-                for emo in ALL_EMOTIONS:
-                    raw_val      = raw_emotions.get(emo, 0.0)
-                    smoothed[emo] = SMOOTH_ALPHA * raw_val + (1 - SMOOTH_ALPHA) * smoothed[emo]
-
-                # Normalise to 100 %
-                total = sum(smoothed.values()) or 1.0
-                display_emotions = {e: (v / total) * 100 for e, v in smoothed.items()}
-
-                # ── Hysteresis + consistency gate ─────────────────────────────
-                # Find the top two emotions in the smoothed scores
-                sorted_s    = sorted(smoothed.items(), key=lambda x: x[1], reverse=True)
-                top_emo     = sorted_s[0][0]
-                top_score   = sorted_s[0][1]
-                second_score = sorted_s[1][1] if len(sorted_s) > 1 else 0.0
-                lead        = top_score - second_score
-
-                # Only push to buffer if it has a meaningful lead over second place
-                if lead >= HYSTERESIS_MARGIN:
-                    dominant_buf.append(top_emo)
-                # else: don't update the buffer — keep existing label stable
-
-                # Switch stable label only when the buffer is fully consistent
-                if len(dominant_buf) == CONSISTENCY_K and len(set(dominant_buf)) == 1:
-                    stable_dominant = dominant_buf[-1]
-
-            except Exception:
-                total = sum(smoothed.values()) or 1.0
-                display_emotions = {e: (v / total) * 100 for e, v in smoothed.items()}
-
-        else:
-            total = sum(smoothed.values()) or 1.0
-            display_emotions = {e: (v / total) * 100 for e, v in smoothed.items()}
+        # ── Analysis happens on another thread; just collect new results ─────
+        analyzer.submit(frame.copy())
+        count, result, error = analyzer.latest()
+        if count != seen:
+            seen = count
+            last_region = result["region"]
+            smoother.update(result["emotions"])
+        if error:
+            last_region = {}  # no face in view
+        stable_dominant = smoother.label
+        display_emotions = smoother.percentages()
 
         # ── Side panel dark overlay ───────────────────────────────────────────
         panel_w = 270
@@ -371,7 +308,7 @@ def run():
                     cv2.FONT_HERSHEY_DUPLEX, 0.70, dom_color, 2, cv2.LINE_AA)
 
         # Divider above dominant label
-        cv2.line(frame, (panel_x, h - 62), (w - 12, h - 62), (85, 85, 85), 1)
+        cv2.line(frame, (panel_x, h - 84), (w - 12, h - 84), (85, 85, 85), 1)
 
         # ── FPS + hints ───────────────────────────────────────────────────────
         cv2.putText(frame, f"FPS: {fps}",
@@ -386,6 +323,7 @@ def run():
         if cv2.waitKey(1) & 0xFF == ord("q"):
             break
 
+    analyzer.stop()
     cap.release()
     cv2.destroyAllWindows()
     print("[INFO] Detector stopped.")

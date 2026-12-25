@@ -1,119 +1,38 @@
-# 😊 Facial Expression Detector
+# Facial Expression Detector
 
-Real-time facial expression detection using your **webcam**, powered by [DeepFace](https://github.com/serengil/deepface) and OpenCV.
+Shows your facial expression live from the webcam: happy, sad, angry, surprise, fear, disgust or neutral, with a score for each.
 
-> Detects 7 emotions: **Happy · Sad · Angry · Surprise · Fear · Disgust · Neutral**
+Built with Python, OpenCV and [DeepFace](https://github.com/serengil/deepface).
 
----
+## Run it
 
-## 📸 Preview
-
-The app opens your webcam and:
-- Draws a **color-coded rounded bounding box** around your face
-- Shows a **floating emotion tag** with emoji above the box
-- Renders a **live emotion confidence bar chart** in the side panel
-- Displays real-time **FPS counter**
-
----
-
-## 🛠️ Setup
-
-### 1. Clone the repo
-```bash
-git clone https://github.com/MxthThunder/facial-expression-detector.git
-cd facial-expression-detector
-```
-
-### 2. Create a virtual environment (recommended)
-```bash
-python -m venv venv
-# Windows
-venv\Scripts\activate
-# macOS/Linux
-source venv/bin/activate
-```
-
-### 3. Install dependencies
 ```bash
 pip install -r requirements.txt
+python detector.py             # asks which camera to use
+python detector.py --camera 0  # skips the question
 ```
 
-> **Note:** First run will auto-download the DeepFace model weights (~100 MB). Internet required.
+The first run downloads a small model file. Press **Q** to quit.
 
----
+## How it works
 
-## ▶️ Run
+1. The main loop reads and draws video frames.
+2. A second thread runs DeepFace on the newest frame only, up to about 6 times a second, so slow analysis doesn't freeze the video or fall behind it.
+3. Scores are averaged over time. The label changes only when a new expression leads by 8 points for 4 readings in a row, which stops it flickering.
 
-```bash
-python detector.py
-```
-
-Press **`Q`** to quit.
-
----
-
-## 📦 Dependencies
-
-| Package | Purpose |
+| File | What's in it |
 |---|---|
-| `deepface` | Emotion analysis AI model |
-| `opencv-python` | Webcam capture & drawing |
-| `tensorflow` | DeepFace backend |
-| `numpy` | Array operations |
+| `detector.py` | Camera, face analysis and drawing |
+| `emotion_state.py` | Background thread and label smoothing |
+| `tests/` | Tests that need no camera or model: `pip install pytest && python -m pytest` |
 
----
+## Limits
 
-## ⚙️ How It Works
+- The emotion model is DeepFace's pre-trained one. I didn't train it, and I haven't measured its accuracy.
+- It follows one face, the largest in view.
+- It reads facial expressions, not how someone actually feels. Don't use it to judge people.
 
-1. **Webcam feed** is captured and mirrored horizontally
-2. Every ~180 ms, **DeepFace** analyzes the frame using the `opencv` face detector
-3. Returns a dictionary of **emotion scores** (0–100%) and the **dominant emotion**
-4. OpenCV draws bounding box, tag, and confidence bars overlaid on the live feed
+## Troubleshooting
 
----
-
-## 🧠 Supported Emotions
-
-| Emotion | Emoji | Box Color |
-|---|---|---|
-| Happy | 😊 | Green |
-| Sad | 😢 | Blue-Orange |
-| Angry | 😠 | Red |
-| Surprise | 😲 | Cyan |
-| Fear | 😨 | Purple |
-| Disgust | 🤢 | Dark Green |
-| Neutral | 😐 | Grey |
-
----
-
-## 📁 Project Structure
-
-```
-facial-expression-detector/
-├── detector.py        # Main application
-├── requirements.txt   # Python dependencies
-└── README.md          # This file
-```
-
----
-
-## 🐛 Troubleshooting
-
-**Camera not opening?**
-- Make sure no other app is using your webcam
-- Try changing `cv2.VideoCapture(0)` to `cv2.VideoCapture(1)` in `detector.py`
-
-**Slow performance?**
-- Increase `analysis_interval` in `detector.py` (e.g. `0.35`)
-- Use a lighter backend: change `detector_backend="opencv"` to `"haarcascade"`
-
-**TensorFlow issues on Mac M1/M2?**
-```bash
-pip install tensorflow-macos tensorflow-metal
-```
-
----
-
-## 📄 License
-
-MIT License — free to use, modify, and distribute.
+- **Camera won't open:** close other apps that use it, or try another number with `--camera`.
+- **Slow:** raise `ANALYSIS_INTERVAL` in `detector.py`.
